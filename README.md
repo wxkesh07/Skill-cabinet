@@ -37,12 +37,30 @@ Skill Cabinet
 
 ## Quick start
 
+### Windows (PowerShell)
+
+```powershell
+# 1. Install Rust
+winget install Rustlang.Rust.GNU
+# or download from https://rustup.rs
+
+# 2. Clone & build (WebView2 is built into Windows 10/11)
+git clone https://github.com/z1bfrr/Claude-Hub.git
+cd Claude-Hub
+cargo build --release
+
+# 3. Run
+.\target\release\skill-cabinet.exe
+```
+
+### Linux (Ubuntu/Debian)
+
 ```bash
 # 1. Install Rust (if needed)
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
 source "$HOME/.cargo/env"
 
-# 2. System deps (Ubuntu/Debian)
+# 2. System deps
 sudo apt-get update && sudo apt-get install -y \
   libwebkit2gtk-4.1-dev libgtk-4-dev libappindicator3-dev librsvg2-dev \
   patchelf pkg-config libssl-dev
@@ -54,6 +72,22 @@ npm install          # only for fonts + typecheck
 cargo build --release
 
 # 4. Run
+./target/release/skill-cabinet
+```
+
+### macOS
+
+```bash
+# 1. Install Rust
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+source "$HOME/.cargo/env"
+
+# 2. Clone & build
+git clone https://github.com/z1bfrr/Claude-Hub.git
+cd Claude-Hub
+cargo build --release
+
+# 3. Run
 ./target/release/skill-cabinet
 ```
 
