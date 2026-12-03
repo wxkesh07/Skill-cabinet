@@ -1,0 +1,18 @@
+[package]
+name = "skill-cabinet-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Skill discovery, download and installation for Claude Code"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+anyhow.workspace = true
+reqwest.workspace = true
+tokio.workspace = true
+flate2.workspace = true
+sha2.workspace = true
+dirs.workspace = true
+percent-encoding.workspace = true
