@@ -45,7 +45,7 @@ winget install Rustlang.Rust.GNU
 # or download from https://rustup.rs
 
 # 2. Clone & build (WebView2 is built into Windows 10/11)
-git clone https://github.com/z1bfrr/Claude-Hub.git
+git clone https://github.com/wxkesh07/Claude-Hub.git
 cd Claude-Hub
 cargo build --release
 
@@ -66,7 +66,7 @@ sudo apt-get update && sudo apt-get install -y \
   patchelf pkg-config libssl-dev
 
 # 3. Clone & build
-git clone https://github.com/z1bfrr/Claude-Hub.git
+git clone https://github.com/wxkesh07/Claude-Hub.git
 cd Claude-Hub
 cargo build --release
 
@@ -82,7 +82,7 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
 source "$HOME/.cargo/env"
 
 # 2. Clone & build
-git clone https://github.com/z1bfrr/Claude-Hub.git
+git clone https://github.com/wxkesh07/Claude-Hub.git
 cd Claude-Hub
 cargo build --release
 
