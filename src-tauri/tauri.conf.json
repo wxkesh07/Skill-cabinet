@@ -4,12 +4,10 @@
   "version": "1.0.0",
   "identifier": "app.skillcabinet.desktop",
   "build": {
-    "beforeDevCommand": "npm run dev",
-    "beforeBuildCommand": "npm run build",
-    "devPath": "http://localhost:1420",
-    "distDir": "../dist"
+    "frontendDist": "../src/renderer"
   },
   "app": {
+    "withGlobalTauri": true,
     "windows": [
       {
         "title": "Skill Cabinet",
@@ -18,13 +16,14 @@
         "minWidth": 1040,
         "minHeight": 680,
         "center": true,
+        "backgroundColor": "#14171a",
         "resizable": true,
         "decorations": true,
         "fullscreen": false
       }
     ],
     "security": {
-      "csp": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: https:; font-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none';"
+      "csp": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: https:; font-src 'self'; connect-src 'self' ipc: http://ipc.localhost; base-uri 'none'; form-action 'none';"
     }
   },
   "bundle": {

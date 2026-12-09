@@ -1,19 +1,39 @@
+// Release builds are GUI apps: without this, Windows opens a console window
+// alongside the cabinet. Debug builds keep the console for logs.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use skill_cabinet_core::{
-    archive::ResolvedRef,
     catalog::CuratedRepo,
-    frontmatter::{build_frontmatter, read_metadata, SkillMeta},
-    github::{GitHub, ParsedRef, RateInfo, RepoInfo, SearchRepo},
-    installer::{Installer, RepoScan, RepoSkill, SkillPreview, UpdateStatus},
-    paths::{claude_paths, folder_name_for},
+    frontmatter::build_frontmatter,
+    github::{GitHub, ParsedRef, RateInfo, SearchRepo},
+    installer::{Installer, RepoScan, SkillPreview, UpdateStatus},
+    paths::claude_paths,
     scanner::{InstalledSkill, Scanner},
     state::{Entry, Settings, State, Store},
 };
-use tauri::{AppHandle, Manager, State as TauriState, Window};
+use tauri::{AppHandle, Manager, State as TauriState};
+use tauri_plugin_clipboard_manager::ClipboardExt;
+use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_opener::OpenerExt;
 
 type CoreState = Arc<AppState>;
+
+const TOKEN_KEY: &str = "github_token";
+
+fn project_dir(settings: &Settings) -> Option<PathBuf> {
+    (!settings.project_path.is_empty()).then(|| PathBuf::from(&settings.project_path))
+}
+
+/// IPC errors cross as plain strings, but the renderer branches on the stable
+/// code (EXISTS offers Replace). Join code and message with a unit separator
+/// that the bridge splits back apart.
+fn skill_err(error: skill_cabinet_core::SkillError) -> String {
+    format!("{}\u{1f}{}", error.code(), error)
+}
 
 struct AppState {
     store: Arc<Store>,
@@ -21,15 +41,38 @@ struct AppState {
     github: Arc<GitHub>,
     installer: Arc<Installer>,
     scanner: Arc<Scanner>,
+    has_token: AtomicBool,
+    token_from_env: bool,
+}
+
+/// The token the GitHub client should start with: env var, saved token, then `gh`.
+fn stored_token(store: &Store) -> Option<String> {
+    std::env::var("GITHUB_TOKEN")
+        .ok()
+        .filter(|t| !t.trim().is_empty())
+        .or_else(|| store.get::<String>(TOKEN_KEY).filter(|t| !t.trim().is_empty()))
+        .or_else(|| {
+            std::process::Command::new("gh")
+                .args(["auth", "token"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .filter(|t| !t.is_empty())
+        })
 }
 
 fn main() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
         .setup(|app| {
             let handle = app.handle().clone();
             let store = Store::new(handle.path().app_data_dir().unwrap().join("state"));
             let state = State::new(store.clone());
-            let github = Arc::new(GitHub::new(None, store.clone()).unwrap());
+            let token = stored_token(&store);
+            let github = Arc::new(GitHub::new(token.clone(), store.clone()).unwrap());
             let installer = Arc::new(Installer::new(github.clone(), state.clone()));
             let scanner = Arc::new(Scanner::new(state.clone()));
 
@@ -39,6 +82,10 @@ fn main() {
                 github,
                 installer,
                 scanner,
+                has_token: AtomicBool::new(token.is_some()),
+                token_from_env: std::env::var("GITHUB_TOKEN")
+                    .map(|t| !t.trim().is_empty())
+                    .unwrap_or(false),
             }));
 
             #[cfg(debug_assertions)]
@@ -78,6 +125,7 @@ fn main() {
             delete_skill_folder,
             // utils
             open_external,
+            open_skills_folder,
             reveal_in_folder,
             copy_to_clipboard,
         ])
@@ -88,15 +136,18 @@ fn main() {
 /// ---------- app ----------
 #[tauri::command]
 async fn app_info(state: TauriState<'_, CoreState>) -> Result<AppInfo, String> {
-    let paths = claude_paths(state.state.settings().project_path.as_ref().filter(|s| !s.is_empty()).map(PathBuf::from).as_deref());
-    let info = state.github.rate().await.map_err(|e| e.to_string())?;
+    let settings = state.state.settings();
+    let paths = claude_paths(project_dir(&settings).as_deref());
+    let info = state.github.rate().await.map_err(skill_err)?;
     Ok(AppInfo {
         version: env!("CARGO_PKG_VERSION").into(),
         platform: std::env::consts::OS.into(),
         home: dirs::home_dir().unwrap_or_default().to_string_lossy().into(),
         paths: paths.into(),
-        settings: state.state.settings(),
+        settings,
         rate: info,
+        has_token: state.has_token.load(Ordering::Relaxed),
+        token_from_env: state.token_from_env,
     })
 }
 
@@ -108,6 +159,10 @@ struct AppInfo {
     paths: PathsInfo,
     settings: Settings,
     rate: RateInfo,
+    #[serde(rename = "hasToken")]
+    has_token: bool,
+    #[serde(rename = "tokenFromEnv")]
+    token_from_env: bool,
 }
 
 #[derive(serde::Serialize)]
@@ -145,35 +200,40 @@ async fn get_settings(state: TauriState<'_, CoreState>) -> Result<Settings, Stri
 
 #[tauri::command]
 async fn save_settings(state: TauriState<'_, CoreState>, patch: Settings) -> Result<Settings, String> {
-    state.state.save_settings(&patch).map_err(|e| e.to_string())
+    state.state.save_settings(&patch).map_err(skill_err)
 }
 
 #[tauri::command]
 async fn pick_project_folder(app: AppHandle) -> Result<Option<String>, String> {
-    use tauri::dialog::DialogExt;
-    let path = app
-        .dialog()
-        .file()
-        .set_title("Choose a project folder")
-        .pick_folder()
-        .await;
-    Ok(path.map(|p| p.to_string_lossy().into()))
+    let path = tauri::async_runtime::spawn_blocking(move || {
+        app.dialog()
+            .file()
+            .set_title("Choose a project folder")
+            .blocking_pick_folder()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    match path {
+        Some(p) => Ok(Some(p.into_path().map_err(|e| e.to_string())?.to_string_lossy().into())),
+        None => Ok(None),
+    }
 }
 
 #[tauri::command]
 async fn set_github_token(state: TauriState<'_, CoreState>, token: String) -> Result<bool, String> {
-    // Re-create the GitHub client with the new token. In the real app we'd hot-swap.
-    // For now the settings just remember it; the next run picks it up.
-    let _ = state.state.save_settings(&Settings {
-        token_from_gh_cli: false,
-        ..state.state.settings()
-    });
-    Ok(!token.trim().is_empty())
+    let token = token.trim().to_string();
+    state
+        .github
+        .set_token(if token.is_empty() { None } else { Some(&token) })
+        .map_err(skill_err)?;
+    state.store.set(TOKEN_KEY, &token).map_err(|e| e.to_string())?;
+    state.has_token.store(!token.is_empty(), Ordering::Relaxed);
+    Ok(!token.is_empty())
 }
 
 #[tauri::command]
 async fn test_github_token(state: TauriState<'_, CoreState>) -> Result<GithubUser, String> {
-    let user = state.github.user().await.map_err(|e| e.to_string())?;
+    let user = state.github.user().await.map_err(skill_err)?;
     Ok(GithubUser {
         login: user.login,
         name: user.name.unwrap_or_default(),
@@ -183,7 +243,7 @@ async fn test_github_token(state: TauriState<'_, CoreState>) -> Result<GithubUse
 
 #[tauri::command]
 async fn github_rate(state: TauriState<'_, CoreState>) -> Result<RateInfo, String> {
-    state.github.rate().await.map_err(|e| e.to_string())
+    state.github.rate().await.map_err(skill_err)
 }
 
 #[derive(serde::Serialize)]
@@ -198,13 +258,11 @@ struct GithubUser {
 async fn get_catalog(state: TauriState<'_, CoreState>) -> Result<CatalogResponse, String> {
     let curated = skill_cabinet_core::catalog::curated();
     let settings = state.state.settings();
+    let targets = claude_paths(project_dir(&settings).as_deref()).into();
     Ok(CatalogResponse {
         curated,
         sources: settings.sources,
-        targets: claude_paths(
-            settings.project_path.as_ref().filter(|s| !s.is_empty()).map(PathBuf::from).as_deref(),
-        )
-        .into(),
+        targets,
     })
 }
 
@@ -217,13 +275,13 @@ struct CatalogResponse {
 
 #[tauri::command]
 async fn parse_ref(input: String) -> Result<ParsedRef, String> {
-    skill_cabinet_core::github::parse_ref(&input).map_err(|e| e.to_string())
+    skill_cabinet_core::github::parse_ref(&input).map_err(skill_err)
 }
 
 #[tauri::command]
 async fn inspect_repo(state: TauriState<'_, CoreState>, input: String, ref_: Option<String>) -> Result<RepoScan, String> {
-    let parsed = skill_cabinet_core::github::parse_ref(&input).map_err(|e| e.to_string())?;
-    let mut scan = state.installer.inspect_repo(&parsed.repo, ref_.or_else(|| if parsed.ref_.is_empty() { None } else { Some(parsed.ref_) })).await.map_err(|e| e.to_string())?;
+    let parsed = skill_cabinet_core::github::parse_ref(&input).map_err(skill_err)?;
+    let mut scan = state.installer.inspect_repo(&parsed.repo, ref_.or_else(|| if parsed.ref_.is_empty() { None } else { Some(parsed.ref_) })).await.map_err(skill_err)?;
     // If the link pointed at a specific skill file, focus the UI on it.
     if !parsed.subpath.is_empty() && parsed.subpath.ends_with("SKILL.md") {
         scan.focus_path = Some(parsed.subpath);
@@ -233,12 +291,12 @@ async fn inspect_repo(state: TauriState<'_, CoreState>, input: String, ref_: Opt
 
 #[tauri::command]
 async fn search_repos(state: TauriState<'_, CoreState>, query: String, page: Option<usize>) -> Result<Vec<SearchRepo>, String> {
-    state.github.search_repos(&query, page.unwrap_or(1)).await.map_err(|e| e.to_string())
+    state.github.search_repos(&query, page.unwrap_or(1)).await.map_err(skill_err)
 }
 
 #[tauri::command]
 async fn preview_skill(state: TauriState<'_, CoreState>, repo: String, skill_path: String, ref_: Option<String>) -> Result<SkillPreview, String> {
-    state.installer.preview(&repo, &skill_path, ref_).await.map_err(|e| e.to_string())
+    state.installer.preview(&repo, &skill_path, ref_).await.map_err(skill_err)
 }
 
 /// ---------- install / manage ----------
@@ -254,6 +312,10 @@ async fn install_skill(
 ) -> Result<Entry, String> {
     let settings = state.state.settings();
     let tgt = target.unwrap_or_else(|| settings.target.clone());
+    let project = project_path
+        .or_else(|| Some(settings.project_path.clone()))
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
     let entry = state
         .installer
         .install(
@@ -261,16 +323,11 @@ async fn install_skill(
             &skill_path,
             ref_,
             &tgt,
-            project_path
-                .as_deref()
-                .or(settings.project_path.as_deref())
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from)
-                .as_deref(),
+            project.as_deref(),
             replace.unwrap_or(false),
         )
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(skill_err)?;
     Ok(entry)
 }
 
@@ -281,14 +338,14 @@ async fn list_installed(state: TauriState<'_, CoreState>) -> Result<Vec<Installe
         .scanner
         .scan(
             Some(&dirs::home_dir().unwrap_or_default()),
-            settings.project_path.as_ref().filter(|s| !s.is_empty()).map(PathBuf::from).as_deref(),
+            project_dir(&settings).as_deref(),
         ))
 }
 
 #[tauri::command]
 async fn uninstall_skill(state: TauriState<'_, CoreState>, folder: String, scope: String) -> Result<(), String> {
     let settings = state.state.settings();
-    let paths = claude_paths(settings.project_path.as_ref().filter(|s| !s.is_empty()).map(PathBuf::from).as_deref());
+    let paths = claude_paths(project_dir(&settings).as_deref());
     let root = if scope == "project" {
         paths.project.ok_or("Pick a project folder first.".to_string())?
     } else {
@@ -305,13 +362,13 @@ async fn uninstall_skill(state: TauriState<'_, CoreState>, folder: String, scope
             dir: dir.to_string_lossy().to_string(),
             ..Default::default()
         });
-    state.installer.uninstall(&entry).map_err(|e| e.to_string())
+    state.installer.uninstall(&entry).map_err(skill_err)
 }
 
 #[tauri::command]
 async fn update_skill(state: TauriState<'_, CoreState>, folder: String, scope: String) -> Result<Entry, String> {
     let settings = state.state.settings();
-    let paths = claude_paths(settings.project_path.as_ref().filter(|s| !s.is_empty()).map(PathBuf::from).as_deref());
+    let paths = claude_paths(project_dir(&settings).as_deref());
     let root = if scope == "project" {
         paths.project.ok_or("Pick a project folder first.".to_string())?
     } else {
@@ -325,7 +382,7 @@ async fn update_skill(state: TauriState<'_, CoreState>, folder: String, scope: S
         .find(|e| e.dir == dir.to_string_lossy().to_string())
         .ok_or("Only skills installed by Skill Cabinet can be updated automatically.".to_string())?
         .clone();
-    state.installer.update(&entry).await.map_err(|e| e.to_string())
+    state.installer.update(&entry).await.map_err(skill_err)
 }
 
 #[tauri::command]
@@ -335,7 +392,7 @@ async fn check_updates(state: TauriState<'_, CoreState>) -> Result<Vec<UpdateSta
         .scanner
         .scan(
             Some(&dirs::home_dir().unwrap_or_default()),
-            settings.project_path.as_ref().filter(|s| !s.is_empty()).map(PathBuf::from).as_deref(),
+            project_dir(&settings).as_deref(),
         );
     let managed: Vec<_> = installed
         .into_iter()
@@ -350,7 +407,7 @@ async fn check_updates(state: TauriState<'_, CoreState>) -> Result<Vec<UpdateSta
             .find(|e| e.dir == skill.dir)
             .cloned()
             .ok_or("registry missing".to_string())?;
-        let upd = state.installer.check_update(&entry).await.map_err(|e| e.to_string())?;
+        let upd = state.installer.check_update(&entry).await.map_err(skill_err)?;
         out.push(upd);
     }
     Ok(out)
@@ -376,7 +433,7 @@ async fn create_skill(
     let settings = state.state.settings();
     let scope_root = if target == "project" {
         let p = project_path
-            .or(settings.project_path.clone())
+            .or_else(|| Some(settings.project_path.clone()))
             .filter(|s| !s.is_empty())
             .ok_or("Pick a project folder first.".to_string())?;
         PathBuf::from(p).join(".claude/skills")
@@ -412,7 +469,7 @@ async fn create_skill(
             .replace("{{topic}}", &trigger)
             .replace("{{slug}}", &safe_slug)
     } else {
-        body.trim()
+        body.trim().to_string()
     };
     let markdown = build_frontmatter(&safe_slug, &trigger, None) + &format!("# {heading}\n\n{prose}\n");
     std::fs::create_dir_all(&dir).unwrap();
@@ -443,7 +500,7 @@ struct CreateResult {
 #[tauri::command]
 async fn read_skill(state: TauriState<'_, CoreState>, folder: String, scope: String) -> Result<SkillFileResponse, String> {
     let settings = state.state.settings();
-    let paths = claude_paths(settings.project_path.as_ref().filter(|s| !s.is_empty()).map(PathBuf::from).as_deref());
+    let paths = claude_paths(project_dir(&settings).as_deref());
     let root = if scope == "project" {
         paths.project.ok_or("Pick a project folder first.")?
     } else {
@@ -462,7 +519,7 @@ struct SkillFileResponse {
 #[tauri::command]
 async fn write_skill(state: TauriState<'_, CoreState>, folder: String, scope: String, markdown: String) -> Result<(), String> {
     let settings = state.state.settings();
-    let paths = claude_paths(settings.project_path.as_ref().filter(|s| !s.is_empty()).map(PathBuf::from).as_deref());
+    let paths = claude_paths(project_dir(&settings).as_deref());
     let root = if scope == "project" {
         paths.project.ok_or("Pick a project folder first.")?
     } else {
@@ -478,7 +535,7 @@ async fn write_skill(state: TauriState<'_, CoreState>, folder: String, scope: St
 #[tauri::command]
 async fn delete_skill_folder(state: TauriState<'_, CoreState>, folder: String, scope: String) -> Result<(), String> {
     let settings = state.state.settings();
-    let paths = claude_paths(settings.project_path.as_ref().filter(|s| !s.is_empty()).map(PathBuf::from).as_deref());
+    let paths = claude_paths(project_dir(&settings).as_deref());
     let root = if scope == "project" {
         paths.project.ok_or("Pick a project folder first.")?
     } else {
@@ -488,39 +545,50 @@ async fn delete_skill_folder(state: TauriState<'_, CoreState>, folder: String, s
     if !dir.to_string_lossy().starts_with(&root.to_string_lossy().to_string()) {
         return Err("Bad path".into());
     }
-    std::fs::remove_dir_all(dir).map_err(|e| e.to_string())?;
-    state.state.remove_entry(dir.to_string_lossy().to_string());
+    let dir_str = dir.to_string_lossy().to_string();
+    std::fs::remove_dir_all(&dir).map_err(|e| e.to_string())?;
+    state.state.remove_entry(dir_str);
     Ok(())
 }
 
 /// ---------- utils ----------
+fn skill_root(app: &AppHandle, scope: &str) -> Result<PathBuf, String> {
+    let settings = app.state::<CoreState>().state.settings();
+    let paths = claude_paths(project_dir(&settings).as_deref());
+    if scope == "project" {
+        paths.project.ok_or_else(|| "Pick a project folder first.".to_string())
+    } else {
+        Ok(paths.personal)
+    }
+}
+
 #[tauri::command]
-async fn open_external(url: String) -> Result<(), String> {
+async fn open_external(app: AppHandle, url: String) -> Result<(), String> {
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return Err("Only web links can be opened.".into());
     }
-    tauri::shell::open(&tauri::Manager::try_get().unwrap().unwrap(), &url, None).map_err(|e| e.to_string())
+    app.opener().open_url(url, None::<&str>).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn open_skills_folder(app: AppHandle, scope: String) -> Result<(), String> {
+    let root = skill_root(&app, &scope)?;
+    std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+    app.opener()
+        .open_path(root.to_string_lossy().to_string(), None::<&str>)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 async fn reveal_in_folder(app: AppHandle, folder: String, scope: String) -> Result<(), String> {
-    let settings = app.state::<CoreState>().state.settings();
-    let paths = claude_paths(settings.project_path.as_ref().filter(|s| !s.is_empty()).map(PathBuf::from).as_deref());
-    let root = if scope == "project" {
-        paths.project.ok_or("Pick a project folder first.")?
-    } else {
-        paths.personal
-    };
-    let file = root.join(folder).join("SKILL.md");
-    tauri::shell::open(&app, file, None).map_err(|e| e.to_string())
+    let root = skill_root(&app, &scope)?;
+    let dir = if folder.is_empty() { root } else { root.join(folder) };
+    app.opener()
+        .reveal_item_in_dir(dir)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-async fn copy_to_clipboard(text: String) -> Result<(), String> {
-    tauri::Manager::try_get()
-        .unwrap()
-        .unwrap()
-        .clipboard()
-        .write_text(text)
-        .map_err(|e| e.to_string())
+async fn copy_to_clipboard(app: AppHandle, text: String) -> Result<(), String> {
+    app.clipboard().write_text(text).map_err(|e| e.to_string())
 }

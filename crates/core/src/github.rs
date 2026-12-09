@@ -1,23 +1,20 @@
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, USER_AGENT};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::{Result, SkillError};
 
 const API: &str = "https://api.github.com";
 const RAW: &str = "https://raw.githubusercontent.com";
-const CODELOAD: &str = "https://codeload.github.com";
 
 /// A small GitHub REST client. Unauthenticated calls are limited to 60/hr, so we
 /// store ETags in the cache and serve 304s from disk. A token from the `gh` CLI
 /// or the GITHUB_TOKEN env var raises the limit to 5,000/hr.
 #[derive(Clone)]
 pub struct GitHub {
-    client: reqwest::Client,
+    client: Arc<std::sync::RwLock<reqwest::Client>>,
     cache: Arc<dyn Cache>,
 }
 
@@ -43,6 +40,21 @@ pub struct RateInfo {
 
 impl GitHub {
     pub fn new(token: Option<String>, cache: Arc<dyn Cache>) -> Result<Self> {
+        let client = Self::build_client(token.as_deref())?;
+        Ok(Self {
+            client: Arc::new(std::sync::RwLock::new(client)),
+            cache,
+        })
+    }
+
+    /// Swap the token on the shared client without rebuilding the app state.
+    pub fn set_token(&self, token: Option<&str>) -> Result<()> {
+        let client = Self::build_client(token)?;
+        *self.client.write().expect("github client lock") = client;
+        Ok(())
+    }
+
+    fn build_client(token: Option<&str>) -> Result<reqwest::Client> {
         let mut headers = HeaderMap::new();
         headers.insert(ACCEPT, HeaderValue::from_static("application/vnd.github+json"));
         headers.insert(
@@ -56,12 +68,11 @@ impl GitHub {
                     .map_err(|_| SkillError::InvalidInput("bad token".into()))?,
             );
         }
-        let client = reqwest::Client::builder()
+        reqwest::Client::builder()
             .default_headers(headers)
             .timeout(std::time::Duration::from_secs(20))
             .build()
-            .map_err(SkillError::Network)?;
-        Ok(Self { client, cache })
+            .map_err(|e| SkillError::Network(e.to_string()))
     }
 
     /// Convenience for the app: no cache, no token.
@@ -69,8 +80,13 @@ impl GitHub {
         Self::new(None, Arc::new(NoCache))
     }
 
+    fn request(&self, url: &str) -> reqwest::RequestBuilder {
+        let client = self.client.read().expect("github client lock");
+        client.get(url)
+    }
+
     async fn get(&self, url: &str, if_none_match: Option<&str>) -> Result<reqwest::Response> {
-        let mut req = self.client.get(url);
+        let mut req = self.request(url);
         if let Some(etag) = if_none_match {
             req = req.header("If-None-Match", etag);
         }
@@ -78,7 +94,7 @@ impl GitHub {
         Ok(res)
     }
 
-    fn cached_get<T: for<'de> Deserialize<'de>>(
+    async fn cached_get<T: for<'de> Deserialize<'de> + Serialize>(
         &self,
         url: &str,
     ) -> crate::Result<Option<T>> {
@@ -127,16 +143,21 @@ impl GitHub {
             return Ok(body);
         }
         if !res.status().is_success() {
+            let status = res.status();
             let text = res.text().await.unwrap_or_default();
             return Err(SkillError::GitHub(format!(
-                "GitHub returned {}. {}",
-                res.status(),
+                "GitHub returned {status}. {}",
                 text.chars().take(200).collect::<String>()
             )));
         }
 
+        let etag = res
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
         let body: T = res.json().await?;
-        if let Some(etag) = res.headers().get("etag").and_then(|v| v.to_str().ok()) {
+        if let Some(etag) = etag {
             self.cache.set(&etag_key, etag.as_bytes());
             self.cache.set(&body_key, &serde_json::to_vec(&body)?);
         }
@@ -145,7 +166,8 @@ impl GitHub {
 
     pub async fn repo(&self, full_name: &str) -> Result<RepoInfo> {
         let url = format!("{API}/repos/{full_name}");
-        self.cached_get(&url)?
+        self.cached_get(&url)
+            .await?
             .ok_or_else(|| SkillError::NotFound(format!("Repository {full_name} not found")))
     }
 
@@ -155,7 +177,8 @@ impl GitHub {
             full_name = full_name,
             branch = utf8_percent_encode(branch, NON_ALPHANUMERIC)
         );
-        self.cached_get(&url)?
+        self.cached_get(&url)
+            .await?
             .ok_or_else(|| SkillError::NotFound("Tree not found".into()))
     }
 
@@ -163,13 +186,14 @@ impl GitHub {
         let q = utf8_percent_encode(query, NON_ALPHANUMERIC);
         let url = format!("{API}/search/repositories?q={q}&sort=stars&order=desc&per_page=20&page={page}");
         let data: SearchResponse = self
-            .cached_get(&url)?
+            .cached_get(&url)
+            .await?
             .ok_or_else(|| SkillError::GitHub("no search response".into()))?;
         Ok(data.items)
     }
 
     pub async fn rate(&self) -> Result<RateInfo> {
-        let res = self.client.get(format!("{API}/rate_limit")).send().await?;
+        let res = self.request(&format!("{API}/rate_limit")).send().await?;
         let remaining = res
             .headers()
             .get("x-ratelimit-remaining")
@@ -190,7 +214,8 @@ impl GitHub {
     }
 
     pub async fn user(&self) -> Result<UserInfo> {
-        self.cached_get::<UserInfo>(&format!("{API}/user"))?
+        self.cached_get::<UserInfo>(&format!("{API}/user"))
+            .await?
             .ok_or_else(|| SkillError::GitHub("not authenticated".into()))
     }
 
@@ -206,7 +231,7 @@ impl GitHub {
                 .collect::<Vec<_>>()
                 .join("/")
         );
-        let res = self.client.get(&url).send().await?;
+        let res = self.request(&url).send().await?;
         if !res.status().is_success() {
             return Err(SkillError::GitHub(format!(
                 "Could not download {path} (HTTP {})",
@@ -214,6 +239,22 @@ impl GitHub {
             )));
         }
         Ok(res.bytes().await?.to_vec())
+    }
+
+    /// Download an arbitrary URL (used for repository tarballs on codeload).
+    pub async fn download(&self, url: &str, max_bytes: u64) -> Result<Option<Vec<u8>>> {
+        let res = self.request(url).send().await?;
+        if !res.status().is_success() {
+            return Ok(None);
+        }
+        if res.content_length().is_some_and(|len| len > max_bytes) {
+            return Ok(None);
+        }
+        let bytes = res.bytes().await?;
+        if bytes.len() as u64 > max_bytes {
+            return Ok(None);
+        }
+        Ok(Some(bytes.to_vec()))
     }
 }
 
@@ -356,6 +397,7 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
 
     #[test]
     fn parses_owner_repo() {

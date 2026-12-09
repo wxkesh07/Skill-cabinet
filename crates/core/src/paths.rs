@@ -31,8 +31,17 @@ pub fn config_dir() -> PathBuf {
 }
 
 pub fn claude_paths(project: Option<&Path>) -> ClaudePaths {
-    let home = home_dir();
-    let personal_root = config_dir();
+    claude_paths_in(None, project)
+}
+
+/// Same as [`claude_paths`], but resolves the home folder from `home` when
+/// given. The scanner and tests use this so they never touch the real home.
+pub fn claude_paths_in(home: Option<&Path>, project: Option<&Path>) -> ClaudePaths {
+    let home = home.map(Path::to_path_buf).unwrap_or_else(home_dir);
+    let personal_root = match std::env::var("CLAUDE_CONFIG_DIR") {
+        Ok(v) if !v.trim().is_empty() => PathBuf::from(v.trim()),
+        _ => home.join(".claude"),
+    };
     let personal = personal_root.join("skills");
     let (project_root, project_dir) = match project {
         Some(p) => {

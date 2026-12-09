@@ -68,7 +68,6 @@ sudo apt-get update && sudo apt-get install -y \
 # 3. Clone & build
 git clone https://github.com/z1bfrr/Claude-Hub.git
 cd Claude-Hub
-npm install          # only for fonts + typecheck
 cargo build --release
 
 # 4. Run
@@ -115,14 +114,12 @@ cargo build --release
 │   ├── tauri.conf.json
 │   └── src/
 │       └── main.rs
-├── src/renderer/
-│   ├── index.html
-│   ├── styles.css
-│   ├── app.js
-│   └── fonts/
-└── test/
-    ├── unit.test.js           # Node unit tests (frontmatter, paths, store)
-    └── smoke-main.js          # Electron smoke test (legacy)
+└── src/renderer/
+    ├── index.html
+    ├── styles.css
+    ├── app.js
+    ├── bridge.js              # window.cabinet → Tauri invoke
+    └── fonts/                 # bundled woff2 (OFL)
 ```
 
 ## Development
@@ -130,12 +127,11 @@ cargo build --release
 ```bash
 # Run tests
 cargo test --workspace
-node --test test/
 
-# Dev UI with hot reload (Electron)
-npm run dev
+# Dev app (debug build, renderer served from disk)
+npx @tauri-apps/cli dev
 
-# Dev Rust only
+# Run the release binary
 cargo run --release
 
 # Lint

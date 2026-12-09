@@ -2,14 +2,24 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <meta
-      http-equiv="Content-Security-Policy"
-      content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: https:; font-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none';"
-    />
     <title>Skill Cabinet</title>
     <link rel="stylesheet" href="styles.css" />
   </head>
   <body data-theme="dark">
+    <div class="splash" id="splash" aria-hidden="true">
+      <div class="splash-lockup">
+        <svg class="splash-mark" viewBox="0 0 26 26">
+          <rect class="splash-drawer" x="3" y="4" width="20" height="4.6" rx="1.2" />
+          <rect class="splash-drawer" x="3" y="10.7" width="20" height="4.6" rx="1.2" />
+          <rect class="splash-drawer" x="3" y="17.4" width="11" height="4.6" rx="1.2" />
+          <circle class="splash-knob" cx="20.6" cy="19.7" r="2.7" />
+        </svg>
+        <div class="splash-word">
+          <span class="splash-name">Skill Cabinet</span>
+          <span class="splash-sub">Community skills into Claude Code</span>
+        </div>
+      </div>
+    </div>
     <header class="top">
       <div class="brand">
         <svg class="mark" viewBox="0 0 26 26" aria-hidden="true">
@@ -281,6 +291,7 @@
       </form>
     </dialog>
 
+    <script src="bridge.js"></script>
     <script src="app.js"></script>
   </body>
 </html>

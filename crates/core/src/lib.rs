@@ -91,6 +91,12 @@ impl From<std::io::Error> for SkillError {
     }
 }
 
+impl From<serde_json::Error> for SkillError {
+    fn from(value: serde_json::Error) -> Self {
+        SkillError::Io(value.to_string())
+    }
+}
+
 impl From<reqwest::Error> for SkillError {
     fn from(value: reqwest::Error) -> Self {
         if value.is_timeout() {

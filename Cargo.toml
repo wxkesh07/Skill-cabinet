@@ -23,7 +23,7 @@ percent-encoding = "2"
 reqwest = { version = "0.12", features = ["rustls-tls", "json", "blocking"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "time"] }
 anyhow = "1"
-tempfile = { version = "3", optional = true }
+tempfile = "3"
 
 # Tauri deps
 tauri = { version = "2", features = ["tauri-runtime-wry"] }

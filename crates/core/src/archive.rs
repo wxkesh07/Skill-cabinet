@@ -1,8 +1,8 @@
-use std::collections::HashMap;
-use std::io::{Read, Seek};
+use std::io::Read;
 use std::path::Path;
 
 use flate2::read::GzDecoder;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{Result, SkillError};
@@ -36,8 +36,8 @@ pub fn extract_skill_tarball(
     for entry in archive.entries()? {
         let mut entry = entry?;
         if entry.header().entry_type().is_file() {
-            let path = entry.path()?;
-            let path_str = path.to_string_lossy();
+            let path = entry.path()?.to_string_lossy().into_owned();
+            let path_str = path.as_str();
             // Tarball has a top-level folder like "repo-<sha>/"
             let rel = if let Some(idx) = path_str.find('/') {
                 &path_str[idx + 1..]
@@ -69,11 +69,12 @@ pub fn extract_skill_tarball(
                 return Err(SkillError::GitHub("Skill too large to install".into()));
             }
             let sha = hex_hash(&data);
+            let size = data.len() as u64;
             files.push(SkillFile {
                 path: rel_path.to_string(),
                 data,
                 sha,
-                size: data.len() as u64,
+                size,
                 skipped: None,
             });
         }
@@ -95,15 +96,16 @@ pub fn write_files(dir: &Path, files: &[SkillFile]) -> Result<usize> {
             continue;
         }
         let abs = root.join(&f.path);
-        let abs = std::fs::canonicalize(&abs)?;
-        if abs != root && !abs.starts_with(&root) {
+        let parent = abs.parent().unwrap_or(&root);
+        std::fs::create_dir_all(parent)?;
+        let parent = std::fs::canonicalize(parent)?;
+        if parent != root && !parent.starts_with(&root) {
             return Err(SkillError::Unsafe(format!(
                 "Refusing to write outside the skill folder: {}",
                 f.path
             )));
         }
-        std::fs::create_dir_all(abs.parent().unwrap())?;
-        std::fs::write(&abs, &f.data)?;
+        std::fs::write(parent.join(abs.file_name().unwrap()), &f.data)?;
         written += 1;
     }
     Ok(written)
@@ -159,10 +161,11 @@ pub async fn resolve_ref(repo: &str, ref_: &str) -> Result<ResolvedRef> {
         .next()
         .and_then(|line| line.split_whitespace().next())
         .map(str::to_string);
+    let pinned = sha.is_some();
     Ok(ResolvedRef {
         ref_: clean.to_string(),
         commit: sha.unwrap_or_else(|| clean.to_string()),
-        pinned: sha.is_some(),
+        pinned,
     })
 }
 
@@ -230,7 +233,7 @@ mod tests {
                 header.set_size(body.len() as u64);
                 header.set_mode(0o644);
                 header.set_cksum();
-                w.append(&header, body).unwrap();
+                w.append(&header, *body).unwrap();
             }
             w.finish().unwrap();
         }

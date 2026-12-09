@@ -122,6 +122,29 @@ function toast(message, kind = 'info', action = null) {
 
 /* ------------------------------------------------------------ boot */
 
+// Anchor the splash clock to the first painted frame: WebView2 can spend a
+// second starting up, and the animation should be seen, not skipped.
+let splashPaintedAt = 0;
+requestAnimationFrame(() =>
+  requestAnimationFrame(() => {
+    splashPaintedAt = performance.now();
+  })
+);
+
+// The splash is a short opening: it waits for the first data to land, but
+// never flashes by faster than one look at the logo.
+function dismissSplash() {
+  const splash = $('splash');
+  if (!splash) return;
+  const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const shownFor = splashPaintedAt ? performance.now() - splashPaintedAt : 0;
+  const wait = Math.max(0, (reduced ? 0 : 1000) - shownFor);
+  setTimeout(() => {
+    splash.classList.add('is-done');
+    setTimeout(() => splash.remove(), 420);
+  }, wait);
+}
+
 async function boot() {
   bindChrome();
   try {
@@ -133,7 +156,7 @@ async function boot() {
   ui.target = ui.info.settings.target || 'personal';
   ui.projectPath = ui.info.settings.projectPath || '';
   document.body.dataset.theme = ui.info.settings.theme || 'dark';
-  $('aboutLine').textContent = `Version ${ui.info.version} · Electron ${ui.info.electron} · ${ui.info.platform}`;
+  $('aboutLine').textContent = `Version ${ui.info.version} · Tauri · ${ui.info.platform}`;
   $('personalPath').textContent = ui.info.paths.personal;
 
   try {
@@ -187,7 +210,10 @@ function bindChrome() {
   $$('#installedScope .seg-btn').forEach((btn) =>
     btn.addEventListener('click', () => {
       ui.installedScope = btn.dataset.scope;
-      $$('#installedScope .seg-btn').forEach((b) => b.classList.toggle('is-on', b === btn));
+      $$('#installedScope .seg-btn').forEach((b) => {
+        b.classList.toggle('is-on', b === btn);
+        b.setAttribute('aria-pressed', String(b === btn));
+      });
       renderInstalled();
     })
   );
@@ -261,12 +287,16 @@ function commitTarget(target) {
 }
 
 function renderTargets() {
-  $$('#targetSwitch .target-opt').forEach((btn) =>
-    btn.classList.toggle('is-on', btn.dataset.target === ui.target)
-  );
-  $$('#drawerTarget .choice').forEach((btn) =>
-    btn.classList.toggle('is-on', btn.dataset.target === ui.target)
-  );
+  $$('#targetSwitch .target-opt').forEach((btn) => {
+    const on = btn.dataset.target === ui.target;
+    btn.classList.toggle('is-on', on);
+    btn.setAttribute('aria-pressed', String(on));
+  });
+  $$('#drawerTarget .choice').forEach((btn) => {
+    const on = btn.dataset.target === ui.target;
+    btn.classList.toggle('is-on', on);
+    btn.setAttribute('aria-pressed', String(on));
+  });
   const projectLabel = ui.projectPath ? baseName(ui.projectPath) : 'No project folder';
   $('targetSwitch').querySelector('[data-target="project"]').title = projectLabel;
   $('projectPath').textContent = ui.projectPath || 'No folder chosen';
@@ -1051,9 +1081,11 @@ function renderSettings() {
     status.textContent = 'No token. Lookups are limited to 60 an hour.';
     status.className = 'token-status';
   }
-  $$('#themeChoice .choice').forEach((b) =>
-    b.classList.toggle('is-on', b.dataset.theme === (ui.info.settings.theme || 'dark'))
-  );
+  $$('#themeChoice .choice').forEach((b) => {
+    const on = b.dataset.theme === (ui.info.settings.theme || 'dark');
+    b.classList.toggle('is-on', on);
+    b.setAttribute('aria-pressed', String(on));
+  });
   renderRate();
 }
 
@@ -1091,7 +1123,11 @@ async function saveToken() {
 async function setTheme(theme) {
   document.body.dataset.theme = theme;
   ui.info.settings.theme = theme;
-  $$('#themeChoice .choice').forEach((b) => b.classList.toggle('is-on', b.dataset.theme === theme));
+  $$('#themeChoice .choice').forEach((b) => {
+    const on = b.dataset.theme === theme;
+    b.classList.toggle('is-on', on);
+    b.setAttribute('aria-pressed', String(on));
+  });
   try {
     await call(api.setTheme(theme));
   } catch (err) {
@@ -1182,4 +1218,4 @@ $('peekCopy').addEventListener('click', async () => {
   }
 });
 
-boot();
+boot().finally(dismissSplash);

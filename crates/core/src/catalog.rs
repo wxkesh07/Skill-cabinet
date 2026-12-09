@@ -1,4 +1,3 @@
-use crate::Result;
 use serde::{Deserialize, Serialize};
 
 /// A curated starter shelf so the app is useful before the user has searched
@@ -39,18 +38,21 @@ pub fn curated() -> Vec<CuratedRepo> {
             title: "Anthropic skills".into(),
             blurb: "The reference collection: docx, pdf, pptx, xlsx, frontend design, skill creator, MCP builder.".into(),
             tags: vec!["official".into(), "documents".into(), "design".into()],
+            is_marketplace: false,
         },
         CuratedRepo {
             repo: "ComposioHQ/awesome-claude-skills".into(),
             title: "Awesome Claude Skills".into(),
             blurb: "Large community index with hundreds of skills and app automations.".into(),
             tags: vec!["community".into(), "index".into(), "automation".into()],
+            is_marketplace: false,
         },
         CuratedRepo {
             repo: "coreyhaines31/marketingskills".into(),
             title: "Marketing skills".into(),
             blurb: "CRO, copywriting, SEO, analytics, ads and attribution playbooks.".into(),
             tags: vec!["marketing".into(), "growth".into()],
+            is_marketplace: false,
         },
         CuratedRepo {
             repo: "obra/superpowers-marketplace".into(),
@@ -64,12 +66,14 @@ pub fn curated() -> Vec<CuratedRepo> {
             title: "Hallmark".into(),
             blurb: "Anti-slop design skill: token discipline and a hard floor against generated-looking UI.".into(),
             tags: vec!["design".into(), "single-skill".into()],
+            is_marketplace: false,
         },
         CuratedRepo {
             repo: "sickn33/agentic-awesome-skills".into(),
             title: "Agentic awesome skills".into(),
             blurb: "Thousands of skills packaged as plugins. Filter by path once scanned.".into(),
             tags: vec!["community".into(), "large".into()],
+            is_marketplace: false,
         },
     ]
 }

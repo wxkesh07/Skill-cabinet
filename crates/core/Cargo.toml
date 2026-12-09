@@ -9,10 +9,15 @@ description = "Skill discovery, download and installation for Claude Code"
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml.workspace = true
-anyhow.workspace = true
 reqwest.workspace = true
 tokio.workspace = true
 flate2.workspace = true
 sha2.workspace = true
+hex.workspace = true
+tar.workspace = true
+chrono.workspace = true
 dirs.workspace = true
 percent-encoding.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,14 +1,21 @@
 use std::path::Path;
+use std::sync::Arc;
 use std::time::SystemTime;
 
-use crate::archive::{SkillFile, extract_skill_tarball, hex_hash, hash_files, write_files};
-use crate::frontmatter::{read_metadata, SkillMeta};
-use crate::github::{GitHub, ParsedRef, RepoInfo, TreeEntry, TreeInfo};
+use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
+use serde::{Deserialize, Serialize};
+
+use crate::archive::{extract_skill_tarball, hash_files, hex_hash, write_files, SkillFile};
+use crate::frontmatter::read_metadata;
+use crate::github::{GitHub, TreeEntry};
 use crate::paths::{claude_paths, folder_name_for, skill_dir};
 use crate::state::{Entry, State};
 use crate::{Result, SkillError};
 
+const MAX_FILE: u64 = 2 * 1024 * 1024;
+const MAX_TOTAL: u64 = 60 * 1024 * 1024;
 const MAX_TARBALL_BYTES: u64 = 500 * 1024 * 1024;
+const CODELOAD: &str = "https://codeload.github.com";
 
 /// One skill as seen in a repository scan.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -94,11 +101,11 @@ impl Installer {
     /// Scan a repository recursively and list every SKILL.md it contains.
     pub async fn inspect_repo(&self, repo: &str, ref_: Option<String>) -> Result<RepoScan> {
         let repo_info = self.github.repo(repo).await?;
-        let branch = ref_.unwrap_or_else(|| repo_info.default_branch.clone());
+        let branch = ref_.clone().unwrap_or_else(|| repo_info.default_branch.clone());
         let tree = self.github.tree(repo, &branch).await?;
         let skills = tree
             .tree
-            .into_iter()
+            .iter()
             .filter(|e| e.kind == "blob" && e.path.ends_with("SKILL.md"))
             .map(|e| RepoSkill {
                 folder: folder_name_for(&e.path),
@@ -212,10 +219,15 @@ impl Installer {
         let tree = self.github.tree(repo, &branch).await?;
 
         // Try tarball first (single request), fall back to per-file API.
-        let files = self
-            .fetch_via_tarball(repo, &branch, skill_path)
-            .await
-            .unwrap_or_else(|| self.fetch_via_files(repo, &branch, skill_path, &tree.tree).await);
+        let files = match self.fetch_via_tarball(repo, &branch, skill_path).await {
+            Some(files) if !files.is_empty() => files,
+            _ => self.fetch_via_files(repo, &branch, skill_path, &tree.tree).await?,
+        };
+        let download_method = if files.is_empty() {
+            "files"
+        } else {
+            "tarball"
+        };
 
         let skill_file = files.iter().find(|f| f.path == "SKILL.md").ok_or_else(|| {
             SkillError::GitHub("The downloaded skill has no SKILL.md and was not installed.".into())
@@ -254,7 +266,8 @@ impl Installer {
                 .iter()
                 .filter_map(|f| f.skipped.as_ref().map(|r| (f.path.clone(), r.clone())))
                 .collect(),
-            download_method: "tarball".to_string(), // best effort; actual method not critical
+            download_method: download_method.to_string(),
+            local: false,
         };
         self.state.add_entry(entry.clone());
         Ok(entry)
@@ -263,7 +276,7 @@ impl Installer {
     /// Re-download the same skill folder and report whether the content hash
     /// differs from what we recorded at install time.
     pub async fn check_update(&self, entry: &Entry) -> Result<UpdateStatus> {
-        let repo_info = self.github.repo(&entry.repo).await?;
+        self.github.repo(&entry.repo).await?;
         let branch = entry.ref_.clone();
         let head = crate::archive::resolve_ref(&entry.repo, &branch).await?;
         let tree = self.github.tree(&entry.repo, &branch).await?;
@@ -299,7 +312,7 @@ impl Installer {
             Some(entry.ref_.clone()),
             &entry.scope,
             if entry.scope == "project" {
-                Some(Path::new(&entry.scope_root).parent().and_then(|p| p.parent()))
+                Path::new(&entry.scope_root).parent().and_then(|p| p.parent())
             } else {
                 None
             },
@@ -331,109 +344,29 @@ impl Installer {
     /// Single-request download: fetch the repo tarball and extract just this
     /// skill's folder. Returns None on any failure so the caller can fall back.
     async fn fetch_via_tarball(&self, repo: &str, ref_: &str, skill_path: &str) -> Option<Vec<SkillFile>> {
-        let url = format!("{CODELOAD}/{repo}/tar.gz/{ref_}", ref_ = percent_encoding::utf8_percent_encode(ref_, percent_encoding::NON_ALPHANUMERIC));
-        let res = self.github.client.get(&url).send().await.ok()?;
-        if !res.status().is_success() {
-            return None;
-        }
-        let bytes = res.bytes().await.ok()?;
-        if bytes.len() as u64 > MAX_TARBALL_BYTES {
-            return None;
-        }
+        let url = format!(
+            "{CODELOAD}/{repo}/tar.gz/{}",
+            utf8_percent_encode(ref_, NON_ALPHANUMERIC)
+        );
+        let bytes = self
+            .github
+            .download(&url, MAX_TARBALL_BYTES)
+            .await
+            .ok()
+            .flatten()?;
         let prefix = skill_path.trim_end_matches("SKILL.md").trim_end_matches('/');
         extract_skill_tarball(&bytes, &format!("{prefix}/")).ok()
     }
 
     /// Per-file fallback: request each blob from the tree API. Used when the
     /// tarball is too big, network blocks it, or the repo has no tarball.
-    async fn fetch_via_files(&self, repo: &str, ref_: &str, skill_path: &str, tree: &[TreeEntry]) -> Vec<SkillFile> {
-        let prefix = skill_path.trim_end_matches("SKILL.md").trim_end_matches('/');
-        let entries: Vec<_> = tree
-            .iter()
-            .filter(|e| e.kind == "blob" && e.path.starts_with(&format!("{prefix}/")))
-            .collect();
-
-        let mut files = Vec::new();
-        let mut total = 0u64;
-        for e in entries {
-            let rel = &e.path[prefix.len() + 1..];
-            if rel.is_empty() {
-                continue;
-            }
-            let size = e.size.unwrap_or(0);
-            if size > MAX_FILE {
-                files.push(SkillFile {
-                    path: rel.to_string(),
-                    data: Vec::new(),
-                    sha: String::new(),
-                    size,
-                    skipped: Some(format!("larger than {} KB", MAX_FILE / 1024)),
-                });
-                continue;
-            }
-            total += size;
-            if total > MAX_TOTAL {
-                return vec![SkillFile {
-                    path: "ERROR".into(),
-                    data: Vec::new(),
-                    sha: String::new(),
-                    size: 0,
-                    skipped: Some("Skill too large to install".into()),
-                }];
-            }
-            if let Ok(data) = self.github.raw(repo, ref_, &e.path).await {
-                let sha = hex_hash(&data);
-                files.push(SkillFile {
-                    path: rel.to_string(),
-                    data,
-                    sha,
-                    size: data.len() as u64,
-                    skipped: None,
-                });
-            }
-        }
-        files
-    }
-}
-
-use std::sync::Arc;
-use percent_encoding::NON_ALPHANUMERIC;
-
-const MAX_FILE: u64 = 2 * 1024 * 1024;
-const MAX_TOTAL: u64 = 60 * 1024 * 1024;
-const CODELOAD: &str = "https://codeload.github.com";
-
-impl Installer {
-    async fn fetch_via_tarball(
-        &self,
-        repo: &str,
-        ref_: &str,
-        skill_path: &str,
-    ) -> Option<Vec<SkillFile>> {
-        let url = format!(
-            "{CODELOAD}/{repo}/tar.gz/{ref_}",
-            repo = repo,
-            ref_ = percent_encoding::utf8_percent_encode(ref_, NON_ALPHANUMERIC).to_string()
-        );
-        let res = self.github.client.get(&url).send().await.ok()?;
-        if !res.status().is_success() {
-            return None;
-        }
-        let bytes = res.bytes().await.ok()?;
-        if bytes.len() as u64 > MAX_TARBALL_BYTES {
-            return None;
-        }
-        let prefix = skill_path.trim_end_matches("SKILL.md").trim_end_matches('/');
-        extract_skill_tarball(&bytes, &format!("{prefix}/")).ok()
-    }
-
     async fn fetch_via_files(
         &self,
         repo: &str,
         ref_: &str,
         skill_path: &str,
         tree: &[TreeEntry],
-    ) -> Vec<SkillFile> {
+    ) -> Result<Vec<SkillFile>> {
         let prefix = skill_path.trim_end_matches("SKILL.md").trim_end_matches('/');
         let entries: Vec<_> = tree
             .iter()
@@ -460,26 +393,21 @@ impl Installer {
             }
             total += size;
             if total > MAX_TOTAL {
-                return vec![SkillFile {
-                    path: "ERROR".into(),
-                    data: Vec::new(),
-                    sha: String::new(),
-                    size: 0,
-                    skipped: Some("Skill too large to install".into()),
-                }];
+                return Err(SkillError::GitHub("Skill too large to install".into()));
             }
             if let Ok(data) = self.github.raw(repo, ref_, &e.path).await {
                 let sha = hex_hash(&data);
+                let size = data.len() as u64;
                 files.push(SkillFile {
                     path: rel.to_string(),
                     data,
                     sha,
-                    size: data.len() as u64,
+                    size,
                     skipped: None,
                 });
             }
         }
-        files
+        Ok(files)
     }
 }
 
@@ -491,8 +419,8 @@ mod tests {
     #[tokio::test]
     async fn install_guards_against_path_traversal() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(Store::new(dir.path().join("state")));
-        let state = Arc::new(State::new(store.clone()));
+        let store = Store::new(dir.path().join("state"));
+        let state = State::new(store);
         let github = Arc::new(GitHub::anonymous().unwrap());
         let inst = Installer::new(github, state);
         // This test would need a mock server; we just ensure the type compiles.

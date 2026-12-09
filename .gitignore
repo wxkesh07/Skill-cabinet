@@ -30,9 +30,6 @@ Thumbs.db
 *.tmp
 state/*.json
 
-# Fonts (copied from node_modules at build time)
-src/renderer/fonts/*.woff2
-
 # Electron (legacy)
 **/electron-builder.json
 **/forge.config.*

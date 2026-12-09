@@ -1,10 +1,12 @@
 use std::path::Path;
+use std::sync::Arc;
 
-use crate::frontmatter::{read_metadata, SkillMeta};
+use serde::{Deserialize, Serialize};
+
 use crate::archive::hex_hash;
-use crate::paths::claude_paths;
-use crate::state::{Entry, State};
-use crate::Result;
+use crate::frontmatter::read_metadata;
+use crate::paths::claude_paths_in;
+use crate::state::State;
 
 /// A skill as it exists on disk, with enough metadata for the UI to show
 /// managed/unmanaged/broken badges.
@@ -40,7 +42,7 @@ impl Scanner {
     }
 
     pub fn scan(&self, home: Option<&Path>, project: Option<&Path>) -> Vec<InstalledSkill> {
-        let paths = claude_paths(project);
+        let paths = claude_paths_in(home, project);
         let mut out = Vec::new();
         let roots = vec![
             (paths.personal.clone(), "personal".to_string()),
@@ -53,7 +55,9 @@ impl Scanner {
             if !root.is_dir() {
                 continue;
             }
-            let entries = std::fs::read_dir(&root).unwrap_or_default();
+            let Ok(entries) = std::fs::read_dir(&root) else {
+                continue;
+            };
             for entry in entries.flatten() {
                 let folder = entry.file_name().to_string_lossy().to_string();
                 if folder.starts_with(".skill-cabinet-") {
@@ -63,8 +67,8 @@ impl Scanner {
                 let skill_file = dir.join("SKILL.md");
                 if !skill_file.is_file() {
                     out.push(InstalledSkill {
-                        folder,
                         name: folder.clone(),
+                        folder,
                         dir: dir.to_string_lossy().to_string(),
                         scope: scope.clone(),
                         scope_root: root.to_string_lossy().to_string(),
@@ -87,7 +91,7 @@ impl Scanner {
                 let markdown = std::fs::read_to_string(&skill_file).unwrap_or_default();
                 let meta = read_metadata(&markdown, &folder);
                 let sha = hex_hash(markdown.as_bytes());
-                let entry = self.state.registry().iter().find(|e| {
+                let entry = self.state.registry().into_iter().find(|e| {
                     std::fs::canonicalize(&e.dir)
                         .map(|d| d == std::fs::canonicalize(&dir).unwrap_or_default())
                         .unwrap_or(false)
@@ -105,11 +109,11 @@ impl Scanner {
                     bytes: dir_bytes(&dir),
                     modified_at: mtime(&skill_file),
                     managed: entry.is_some(),
-                    repo: entry.and_then(|e| Some(e.repo.clone())),
-                    ref_: entry.and_then(|e| Some(e.ref_.clone())),
-                    commit: entry.and_then(|e| Some(e.commit.clone())),
-                    skill_path: entry.and_then(|e| Some(e.skill_path.clone())),
-                    installed_at: entry.and_then(|e| Some(e.installed_at.clone())),
+                    repo: entry.as_ref().map(|e| e.repo.clone()),
+                    ref_: entry.as_ref().map(|e| e.ref_.clone()),
+                    commit: entry.as_ref().map(|e| e.commit.clone()),
+                    skill_path: entry.as_ref().map(|e| e.skill_path.clone()),
+                    installed_at: entry.as_ref().map(|e| e.installed_at.clone()),
                     broken: false,
                 });
             }
@@ -161,12 +165,10 @@ fn mtime(file: &Path) -> Option<String> {
         .map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339())
 }
 
-use std::sync::Arc;
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::{State, Store};
+    use crate::state::{Entry, State, Store};
 
     #[test]
     fn scanner_reports_managed_local_and_broken() {
@@ -181,13 +183,13 @@ mod tests {
         std::fs::create_dir_all(personal.join("not-a-skill")).unwrap();
 
         let state_dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(Store::new(state_dir.path().join("state")));
-        let state = Arc::new(State::new(store.clone()));
+        let store = Store::new(state_dir.path().join("state"));
+        let state = State::new(store);
         state.add_entry(Entry {
             folder: "pdf".into(),
             dir: personal.join("pdf").to_string_lossy().to_string(),
             name: "pdf".into(),
-            repo: Some("anthropics/skills".into()),
+            repo: "anthropics/skills".into(),
             ..Default::default()
         });
 

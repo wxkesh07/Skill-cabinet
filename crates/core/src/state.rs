@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -35,7 +34,7 @@ impl Store {
         serde_json::from_slice(&bytes).ok()
     }
 
-    pub fn set<T: Serialize>(&self, key: &str, value: &T) -> Result<()> {
+    pub fn set<T: Serialize + ?Sized>(&self, key: &str, value: &T) -> Result<()> {
         let file = self.file(key);
         let tmp = file.with_extension("tmp");
         let json = serde_json::to_vec_pretty(value)?;
@@ -47,12 +46,37 @@ impl Store {
     pub fn delete(&self, key: &str) {
         let _ = std::fs::remove_file(self.file(key));
     }
+
+    fn get_raw(&self, key: &str) -> Option<Vec<u8>> {
+        std::fs::read(self.file(key)).ok()
+    }
+
+    fn set_raw(&self, key: &str, value: &[u8]) {
+        let file = self.file(key);
+        let tmp = file.with_extension("tmp");
+        if std::fs::write(&tmp, value).is_ok() {
+            let _ = std::fs::rename(tmp, file);
+        }
+    }
+}
+
+impl crate::github::Cache for Store {
+    fn get(&self, key: &str) -> Option<Vec<u8>> {
+        self.get_raw(key)
+    }
+    fn set(&self, key: &str, value: &[u8]) {
+        self.set_raw(key, value);
+    }
+    fn delete(&self, key: &str) {
+        let _ = std::fs::remove_file(self.file(key));
+    }
 }
 
 const REGISTRY_KEY: &str = "registry";
 const SETTINGS_KEY: &str = "settings";
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct Settings {
     pub theme: String,
     pub target: String,
@@ -197,7 +221,7 @@ mod tests {
     fn state_keeps_registry_with_dedupe() {
         let dir = tempdir().unwrap();
         let store = Store::new(dir.path().join("state"));
-        let state = State::new(Arc::new(store));
+        let state = State::new(store);
         state.add_entry(Entry { folder: "pdf".into(), dir: "/a/pdf".into(), name: "pdf".into(), ..Default::default() });
         state.add_entry(Entry { folder: "pdf".into(), dir: "/a/pdf".into(), name: "pdf2".into(), ..Default::default() });
         assert_eq!(state.registry().len(), 1);
@@ -210,7 +234,7 @@ mod tests {
     fn settings_defaults() {
         let dir = tempdir().unwrap();
         let store = Store::new(dir.path().join("state"));
-        let state = State::new(Arc::new(store));
+        let state = State::new(store);
         let s = state.settings();
         assert_eq!(s.theme, "dark");
         assert_eq!(s.target, "personal");
